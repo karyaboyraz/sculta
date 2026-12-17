@@ -1454,6 +1454,8 @@ fn render_framebuffer(
                 std::array::from_fn(|i| {
                     if style.pass == SpritePass::Albedo {
                         t.base[i]
+                    } else if style.pass == SpritePass::Emission {
+                        t.emissive
                     } else {
                         let n = if t.is_smooth { t.corner_n[i] } else { t.face_n } * flip;
                         [n.dot(cam.right), n.dot(cam.up), -n.dot(cam.fwd)].map(|v| (v * 0.5 + 0.5) as f32)
@@ -1501,7 +1503,7 @@ fn render_framebuffer(
                         _ => [1.0; 3],
                     };
                     let emissive = if style.pass == SpritePass::Lit { t.emissive } else { [0.0; 3] };
-                    let replace = style.pass == SpritePass::Normal;
+                    let replace = matches!(style.pass, SpritePass::Normal | SpritePass::Emission);
                     fb.raster_tri_textured(p, k, uv, tint, emissive, replace, image, *vp);
                     continue;
                 }
@@ -1634,6 +1636,8 @@ pub enum SpritePass {
     Albedo,
     /// Camera-space surface normal (+X right, +Y up, +Z towards the viewer) as `n * 0.5 + 0.5`.
     Normal,
+    /// Emissive colour; everything else is opaque black, so hidden glows stay hidden.
+    Emission,
 }
 
 /// Framing and content of sprite frames.

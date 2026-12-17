@@ -89,3 +89,21 @@ fn pivot_and_scale_place_the_model_origin() {
     assert_eq!(pixel(&png, 29, 40)[3], 0);
     assert_eq!(pixel(&png, 20, 50)[3], 0);
 }
+
+#[test]
+fn emission_pass_shows_only_glow() {
+    let dark = frame(SpriteOptions { pass: SpritePass::Emission, ..SpriteOptions::default() });
+    assert_eq!(pixel(&dark, 32, 32), [0, 0, 0, 255]);
+    let mut lamp = textured_quad([220, 20, 20, 255]);
+    lamp.materials[0].emissive = [0.0, 1.0, 0.0];
+    let options = SpriteOptions {
+        directions: 1,
+        width: 64,
+        height: 64,
+        elevation_deg: 0.0,
+        pass: SpritePass::Emission,
+        ..SpriteOptions::default()
+    };
+    let png = render_sprite_sequence(&[lamp], &options).unwrap().remove(0).remove(0);
+    assert_eq!(pixel(&png, 32, 32), [0, 255, 0, 255]);
+}

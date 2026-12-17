@@ -42,7 +42,7 @@ fn command_usage(cmd: &str) -> Option<String> {
         ),
         "inspect" => "[--unit|-u m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>".into(),
         "spec" => "[--dialect|-d pipe|compact] [--topic|-t TOPIC | TOPIC] [--gbnf]".into(),
-        "sprites" => "IN.glb [--list] [--anim NAME] [--anim-from LIB.glb] [--frames N] [--directions N] [--size PX|WxH] [--elevation DEG] [--azimuth DEG] [--ppu N] [--pivot X,Y] [--supersample N] [--pass lit|albedo|normal] --out NAME.png".into(),
+        "sprites" => "IN.glb [--list] [--anim NAME] [--anim-from LIB.glb] [--frames N] [--times S,S,..] [--hide NODE] [--directions N] [--size PX|WxH] [--elevation DEG] [--azimuth DEG] [--ppu N] [--pivot X,Y] [--supersample N] [--pass lit|albedo|normal|emission] --out NAME.png".into(),
         "version" => return Some("sculta version | sculta --version | sculta -V".into()),
         _ => return None,
     };

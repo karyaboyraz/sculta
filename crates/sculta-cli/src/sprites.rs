@@ -5,12 +5,13 @@ use std::path::PathBuf;
 use sculta_core::render::{SpriteOptions, SpritePass};
 
 const USAGE: &str = "sculta sprites IN.glb [--list] [--anim NAME] [--anim-from LIB.glb] [--frames N] [--directions N] \
-[--size PX|WxH] [--elevation DEG] [--azimuth DEG] [--ppu N] [--pivot X,Y] [--supersample N] [--pass lit|albedo|normal] --out NAME.png";
+[--times S,S,..] [--hide NODE] [--size PX|WxH] [--elevation DEG] [--azimuth DEG] [--ppu N] [--pivot X,Y] [--supersample N] [--pass lit|albedo|normal|emission] --out NAME.png";
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let (mut input, mut out, mut anim) = (None, None::<PathBuf>, None);
     let (mut frames, mut list, mut library) = (8usize, false, None::<String>);
     let mut options = SpriteOptions::default();
+    let (mut hidden, mut chosen) = (Vec::new(), None::<Vec<f64>>);
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut value = || it.next().ok_or_else(|| format!("{arg} requires a value"));
@@ -20,6 +21,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "--list" => list = true,
             "--anim" => anim = Some(value()?.clone()),
             "--frames" => frames = number(value()?)?,
+            "--hide" => hidden.push(value()?.clone()),
+            "--times" => chosen = Some(value()?.split(',').map(real).collect::<Result<_, _>>()?),
             "--anim-from" => library = Some(value()?.clone()),
             "--directions" => options.directions = number(value()?)?,
             "--size" => {
@@ -41,7 +44,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     "lit" => SpritePass::Lit,
                     "albedo" => SpritePass::Albedo,
                     "normal" => SpritePass::Normal,
-                    other => return Err(format!("unknown pass '{other}' (lit|albedo|normal)")),
+                    "emission" => SpritePass::Emission,
+                    other => return Err(format!("unknown pass '{other}' (lit|albedo|normal|emission)")),
                 }
             }
             "--out" | "-o" => out = Some(PathBuf::from(value()?)),
@@ -51,7 +55,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
     }
     let input = input.ok_or(USAGE)?;
-    let bytes = std::fs::read(&input).map_err(|e| format!("read {input}: {e}"))?;
+    let mut bytes = std::fs::read(&input).map_err(|e| format!("read {input}: {e}"))?;
+    if !hidden.is_empty() {
+        bytes = sculta_core::pose::without_nodes(&bytes, &hidden)?;
+    }
     let library = library
         .map(|path| std::fs::read(&path).map_err(|e| format!("read {path}: {e}")))
         .transpose()?;
@@ -74,6 +81,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         None => vec![0.0],
     };
+    // Explicit times, in seconds, replace the even spacing.
+    let times = chosen.unwrap_or(times);
+    if !(1..=256).contains(&times.len()) {
+        return Err("--times takes 1 to 256 values".into());
+    }
     let poses = times
         .iter()
         .map(|&t| {
@@ -85,7 +97,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let stem = out.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     for (f, pose) in rendered.iter().enumerate() {
         for (d, png) in pose.iter().enumerate() {
-            let path = out.with_file_name(format!("{stem}_d{d:02}_f{f:02}.png"));
+            // `{d}` and `{f}` in the output name choose your own naming; otherwise both are appended.
+            let name = if stem.contains("{d}") || stem.contains("{f}") {
+                stem.replace("{d}", &d.to_string()).replace("{f}", &format!("{f:02}"))
+            } else {
+                format!("{stem}_d{d:02}_f{f:02}")
+            };
+            let path = out.with_file_name(format!("{name}.png"));
             std::fs::write(&path, png).map_err(|e| format!("write {}: {e}", path.display()))?;
         }
     }

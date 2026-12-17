@@ -70,3 +70,10 @@ fn unknown_animation_lists_what_exists() {
     let error = pose_glb(&skinned_triangle(), Some("run"), 0.0).unwrap_err();
     assert!(error.contains("slide"), "{error}");
 }
+
+#[test]
+fn hiding_an_unknown_node_names_the_meshes() {
+    let error = sculta_core::pose::without_nodes(&skinned_triangle(), &["sword".into()]).unwrap_err();
+    assert!(error.contains("sword"), "{error}");
+    assert!(sculta_core::pose::without_nodes(&skinned_triangle(), &["bone".into()]).is_ok());
+}

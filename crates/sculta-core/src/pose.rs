@@ -274,6 +274,27 @@ fn worlds(nodes: &[Value]) -> Vec<Mat> {
         .collect()
 }
 
+/// A copy of the GLB without the meshes of the named nodes, such as a weapon not in use.
+pub fn without_nodes(bytes: &[u8], names: &[String]) -> Result<Vec<u8>, String> {
+    let mut glb = parse(bytes)?;
+    let nodes = glb.json["nodes"].as_array_mut().ok_or("GLB has no nodes")?;
+    for name in names {
+        let mut found = false;
+        for node in nodes.iter_mut().filter(|n| n["name"].as_str() == Some(name)) {
+            if let Some(obj) = node.as_object_mut() {
+                obj.remove("mesh");
+                obj.remove("skin");
+                found = true;
+            }
+        }
+        if !found {
+            let have: Vec<&str> = nodes.iter().filter(|n| !n["mesh"].is_null()).filter_map(|n| n["name"].as_str()).collect();
+            return Err(format!("no node named '{name}'; nodes with a mesh: {}", have.join(", ")));
+        }
+    }
+    Ok(write(&glb))
+}
+
 /// A static copy of the GLB in `bytes`, posed at `time` seconds of the named animation.
 /// With no name the file is posed in its own node transforms (the bind or rest pose).
 pub fn pose_glb(bytes: &[u8], animation: Option<&str>, time: f64) -> Result<Vec<u8>, String> {
