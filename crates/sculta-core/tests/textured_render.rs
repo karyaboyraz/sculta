@@ -2,7 +2,7 @@
 
 use sculta_core::math::Vec3;
 use sculta_core::mesh::{Material, PolyMesh, Texture};
-use sculta_core::render::render_sprite_pngs;
+use sculta_core::render::{render_sprite_pngs, render_sprite_sequence, SpriteOptions, SpritePass};
 use smallvec::SmallVec;
 
 fn solid_png(rgba: [u8; 4]) -> Vec<u8> {
@@ -59,4 +59,33 @@ fn sprite_shows_the_texture_on_a_transparent_background() {
 fn transparent_texels_are_cut_out() {
     let frames = render_sprite_pngs(&textured_quad([220, 20, 20, 0]), 64, 1, 0.0).unwrap();
     assert_eq!(pixel(&frames[0], 32, 32)[3], 0);
+}
+
+fn frame(options: SpriteOptions) -> Vec<u8> {
+    let options = SpriteOptions { directions: 1, width: 64, height: 64, elevation_deg: 0.0, ..options };
+    render_sprite_sequence(&[textured_quad([220, 20, 20, 255])], &options).unwrap().remove(0).remove(0)
+}
+
+#[test]
+fn albedo_is_unlit_and_normal_faces_the_viewer() {
+    let albedo = frame(SpriteOptions { pass: SpritePass::Albedo, ..SpriteOptions::default() });
+    assert_eq!(pixel(&albedo, 32, 32), [220, 20, 20, 255]);
+    let normal = frame(SpriteOptions { pass: SpritePass::Normal, supersample: 2, ..SpriteOptions::default() });
+    let [r, g, b, a] = pixel(&normal, 32, 32);
+    assert!((127..=128).contains(&r) && (127..=128).contains(&g) && b >= 254 && a == 255, "{r} {g} {b} {a}");
+}
+
+#[test]
+fn pivot_and_scale_place_the_model_origin() {
+    // 8 px per unit: the 2 x 2 quad is 16 px wide around the pivot.
+    let png = frame(SpriteOptions {
+        pixels_per_unit: Some(8.0),
+        pivot: Some([20.0, 40.0]),
+        ..SpriteOptions::default()
+    });
+    assert_eq!(pixel(&png, 13, 33)[3], 255);
+    assert_eq!(pixel(&png, 26, 46)[3], 255);
+    assert_eq!(pixel(&png, 11, 40)[3], 0);
+    assert_eq!(pixel(&png, 29, 40)[3], 0);
+    assert_eq!(pixel(&png, 20, 50)[3], 0);
 }

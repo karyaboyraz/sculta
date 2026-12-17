@@ -277,19 +277,48 @@ fn worlds(nodes: &[Value]) -> Vec<Mat> {
 /// A static copy of the GLB in `bytes`, posed at `time` seconds of the named animation.
 /// With no name the file is posed in its own node transforms (the bind or rest pose).
 pub fn pose_glb(bytes: &[u8], animation: Option<&str>, time: f64) -> Result<Vec<u8>, String> {
+    pose_glb_from(bytes, None, animation, time)
+}
+
+/// [`pose_glb`] with the animation taken from a second file, such as a shared clip library.
+/// Channels are matched by node name, so both files must use the same skeleton.
+pub fn pose_glb_from(
+    bytes: &[u8],
+    library: Option<&[u8]>,
+    animation: Option<&str>,
+    time: f64,
+) -> Result<Vec<u8>, String> {
     let mut glb = parse(bytes)?;
+    let library = library.map(parse).transpose()?;
     let mut nodes = glb.json["nodes"].as_array().cloned().unwrap_or_default();
     if let Some(name) = animation {
-        let list = animation_list(&glb)?;
+        let source = library.as_ref().unwrap_or(&glb);
+        let list = animation_list(source)?;
+        let targets: Option<HashMap<&str, usize>> = library.as_ref().map(|_| {
+            nodes.iter().enumerate().filter_map(|(i, n)| Some((n["name"].as_str()?, i))).collect()
+        });
         let index = list.iter().position(|a| a.name == name).ok_or_else(|| {
             let names: Vec<&str> = list.iter().map(|a| a.name.as_str()).collect();
             format!("no animation named '{name}'; the file has: {}", names.join(", "))
         })?;
-        for (node, path, input, output, mode) in glb.channels(index)? {
-            if node >= nodes.len() || input.count == 0 {
+        let mut values = Vec::new();
+        for (node, path, input, output, mode) in source.channels(index)? {
+            if input.count == 0 {
                 continue;
             }
-            let v = sample(&glb, &input, &output, &mode, path == "rotation", time);
+            let node = match &targets {
+                Some(map) => source.json["nodes"][node]["name"].as_str().and_then(|n| map.get(n)).copied(),
+                None => Some(node).filter(|&n| n < nodes.len()),
+            };
+            if let Some(node) = node {
+                values.push((node, path.clone(), sample(source, &input, &output, &mode, path == "rotation", time)));
+            }
+        }
+        if values.is_empty() {
+            return Err(format!("animation '{name}' moves no node of this model"));
+        }
+        drop(targets);
+        for (node, path, v) in values {
             if let Some(obj) = nodes[node].as_object_mut() {
                 obj.remove("matrix");
                 obj.insert(path, json!(v));

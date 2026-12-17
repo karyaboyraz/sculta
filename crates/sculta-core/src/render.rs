@@ -239,6 +239,7 @@ impl Framebuffer {
         uv: [[f32; 2]; 3],
         tint: [[f32; 3]; 3],
         emissive: [f32; 3],
+        replace: bool,
         image: &texture::Image,
         vp: (i32, i32, i32, i32),
     ) {
@@ -296,7 +297,8 @@ impl Framebuffer {
                 self.zbuf[i] = z;
                 for ch in 0..3 {
                     let lit = a * tint[0][ch] + b * tint[1][ch] + c * tint[2][ch];
-                    self.rgb[i * 3 + ch] = (texel[ch] * lit + emissive[ch] * 255.0).clamp(0.0, 255.0) as u8;
+                    let colour = if replace { 255.0 } else { texel[ch] };
+                    self.rgb[i * 3 + ch] = (colour * lit + emissive[ch] * 255.0).clamp(0.0, 255.0) as u8;
                 }
             }
         }
@@ -1201,7 +1203,7 @@ fn render_views_to_png(
     views: &[ViewSpec<'_>],
     options: PreviewOptions,
 ) -> Result<Vec<u8>, String> {
-    render_framebuffer(mesh, size, size, views, options, None)
+    render_framebuffer(mesh, size, size, views, options, Style::default(), None)
 }
 
 /// Render one explicitly framed view. The camera's vertical span or field of
@@ -1211,7 +1213,7 @@ pub fn render_camera_png_bytes(mesh: &PolyMesh, camera: &Camera) -> Result<Vec<u
     let clipped = frame.clip(mesh);
     let vp = (0, 0, camera.width as i32, camera.height as i32);
     render_framebuffer(clipped.as_ref().unwrap_or(mesh), camera.width, camera.height,
-        &[("", frame.axes, vp)], PreviewOptions::default(), Some(&frame))
+        &[("", frame.axes, vp)], PreviewOptions::default(), Style::default(), Some(&frame))
 }
 
 fn render_framebuffer(
@@ -1220,6 +1222,7 @@ fn render_framebuffer(
     height: usize,
     views: &[ViewSpec<'_>],
     options: PreviewOptions,
+    style: Style,
     frame: Option<&Frame>,
 ) -> Result<Vec<u8>, String> {
     if frame.is_none() && (mesh.faces.is_empty() || mesh.verts.is_empty()) {
@@ -1446,6 +1449,17 @@ fn render_framebuffer(
             let key_dir = (cam.right * 0.45 + cam.up * 0.65 - cam.fwd * 0.62).normalized();
             let fill_dir = (-cam.right * 0.6 + cam.up * 0.3 - cam.fwd * 0.5).normalized();
 
+            // Unlit passes replace each corner's light with flat colour or the encoded normal.
+            let flat = |t: &RenderTri, flip: f64| -> [[f32; 3]; 3] {
+                std::array::from_fn(|i| {
+                    if style.pass == SpritePass::Albedo {
+                        t.base[i]
+                    } else {
+                        let n = if t.is_smooth { t.corner_n[i] } else { t.face_n } * flip;
+                        [n.dot(cam.right), n.dot(cam.up), -n.dot(cam.fwd)].map(|v| (v * 0.5 + 0.5) as f32)
+                    }
+                })
+            };
             let paint_frame = |t: &RenderTri| {
                 frame.filter(|f| f.perspective && (t.base[0] != t.base[1] || t.base[1] != t.base[2]))
             };
@@ -1473,22 +1487,28 @@ fn render_framebuffer(
                 if let Some((image, uv)) =
                     t.texture.and_then(|(m, uv)| Some((images.get(m)?.as_ref()?, uv)))
                 {
-                    let tint = std::array::from_fn(|i| {
+                    let lit = std::array::from_fn(|i| {
                         let n = if t.is_smooth { t.corner_n[i] } else { t.face_n } * flip;
                         let ndotk = n.dot(key_dir).max(0.0);
                         let ndotf = n.dot(fill_dir).max(0.0);
                         let lum = (0.24 + 0.16 * (0.5 + 0.5 * n.z) + 0.52 * ndotk + 0.18 * ndotf) as f32;
                         t.base[i].map(|c| c * lum)
                     });
+                    let tint = if style.pass == SpritePass::Lit { lit } else { flat(t, flip) };
                     let p = [p0, p1, p2];
                     let k = match frame {
                         Some(f) if f.perspective => p.map(|v| f.reciprocal_distance(v[2])),
                         _ => [1.0; 3],
                     };
-                    fb.raster_tri_textured(p, k, uv, tint, t.emissive, image, *vp);
+                    let emissive = if style.pass == SpritePass::Lit { t.emissive } else { [0.0; 3] };
+                    let replace = style.pass == SpritePass::Normal;
+                    fb.raster_tri_textured(p, k, uv, tint, emissive, replace, image, *vp);
                     continue;
                 }
-                if t.is_smooth {
+                if style.pass != SpritePass::Lit {
+                    let [c0, c1, c2] = flat(t, flip).map(|c| c.map(|v| (v * 255.0).clamp(0.0, 255.0)));
+                    fb.raster_tri_gouraud(None, p0, p1, p2, c0, c1, c2, *vp);
+                } else if t.is_smooth {
                     let shade = |nv: Vec3, base: [f32; 3]| -> [f32; 3] {
                         let nv = nv * flip;
                         let ndotk = nv.dot(key_dir).max(0.0);
@@ -1547,12 +1567,14 @@ fn render_framebuffer(
             let infinity_depth = frame
                 .filter(|f| f.perspective)
                 .map(|f| f.buffer_depth(f64::INFINITY) as f32);
-            for &(a, b) in &feature_edges {
+            for &(a, b) in feature_edges.iter().filter(|_| style.pass == SpritePass::Lit) {
                 fb.draw_line_z(proj_verts[a], proj_verts[b], [32, 42, 58], infinity_depth, *vp);
             }
 
             // Fast branchless 3x3 depth-discontinuity silhouette & screen-space cavity AO pass
-            apply_ssao_and_silhouettes(&mut fb, ssao_vp);
+            if style.pass == SpritePass::Lit {
+                apply_ssao_and_silhouettes(&mut fb, ssao_vp);
+            }
 
             // Back-to-front alpha-blended translucent pass (tested against opaque zbuf)
             if !translucent_indices.is_empty() {
@@ -1598,8 +1620,54 @@ fn render_framebuffer(
             }
         }
 
-        Ok(encode_png(&fb))
+        Ok(if style.shrink > 1 { encode_png(&shrink(&fb, style.shrink)) } else { encode_png(&fb) })
     })
+}
+
+/// What each sprite pixel holds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SpritePass {
+    /// Studio-lit colour with cavity shading.
+    #[default]
+    Lit,
+    /// Material and texture colour with no lighting, for a game that lights sprites itself.
+    Albedo,
+    /// Camera-space surface normal (+X right, +Y up, +Z towards the viewer) as `n * 0.5 + 0.5`.
+    Normal,
+}
+
+/// Framing and content of sprite frames.
+#[derive(Debug, Clone)]
+pub struct SpriteOptions {
+    pub width: usize,
+    pub height: usize,
+    pub directions: usize,
+    pub elevation_deg: f64,
+    /// Azimuth of direction 0, from the front view, counter-clockwise about Z.
+    pub azimuth_deg: f64,
+    /// Fixed output scale. `None` fits all poses into the frame.
+    pub pixels_per_unit: Option<f64>,
+    /// Output pixel the model origin lands on. `None` centres the model.
+    pub pivot: Option<[f64; 2]>,
+    /// Render at this multiple of the size and average down.
+    pub supersample: usize,
+    pub pass: SpritePass,
+}
+
+impl Default for SpriteOptions {
+    fn default() -> Self {
+        Self {
+            width: 128,
+            height: 128,
+            directions: 8,
+            elevation_deg: 30.0,
+            azimuth_deg: 0.0,
+            pixels_per_unit: None,
+            pivot: None,
+            supersample: 1,
+            pass: SpritePass::Lit,
+        }
+    }
 }
 
 /// Transparent orthographic sprites of `mesh` seen from `count` evenly spaced directions.
@@ -1612,18 +1680,18 @@ pub fn render_sprite_pngs(
     count: usize,
     elevation_deg: f64,
 ) -> Result<Vec<Vec<u8>>, String> {
-    let mut frames = render_sprite_sequence(std::slice::from_ref(mesh), size, count, elevation_deg)?;
+    let options = SpriteOptions { width: size, height: size, directions: count, elevation_deg, ..SpriteOptions::default() };
+    let mut frames = render_sprite_sequence(std::slice::from_ref(mesh), &options)?;
     Ok(frames.pop().unwrap_or_default())
 }
 
 /// [`render_sprite_pngs`] for the poses of one animation: one list of directions per pose,
-/// all framed by the space the whole sequence occupies.
+/// all framed alike.
 pub fn render_sprite_sequence(
     poses: &[PolyMesh],
-    size: usize,
-    count: usize,
-    elevation_deg: f64,
+    options: &SpriteOptions,
 ) -> Result<Vec<Vec<Vec<u8>>>, String> {
+    let SpriteOptions { width, height, directions: count, elevation_deg, supersample, .. } = *options;
     if poses.is_empty() || poses.iter().any(|m| m.faces.is_empty() || m.verts.is_empty()) {
         return Err("cannot render empty mesh".into());
     }
@@ -1633,53 +1701,72 @@ pub fn render_sprite_sequence(
     if !(-89.0..=89.0).contains(&elevation_deg) {
         return Err("sprite elevation must be in -89..=89 degrees".into());
     }
+    if !(1..=8).contains(&supersample) || width.max(height).saturating_mul(supersample) > 2048 {
+        return Err("supersample must be in 1..=8 and size * supersample at most 2048".into());
+    }
+    if options.pixels_per_unit.is_some_and(|k| !(k.is_finite() && k > 0.0)) {
+        return Err("pixels per unit must be positive".into());
+    }
     let mut bb = poses[0].aabb();
     for pose in &poses[1..] {
         let other = pose.aabb();
         bb.min = Vec3::new(bb.min.x.min(other.min.x), bb.min.y.min(other.min.y), bb.min.z.min(other.min.z));
         bb.max = Vec3::new(bb.max.x.max(other.max.x), bb.max.y.max(other.max.y), bb.max.z.max(other.max.z));
     }
-    let centre = [
+    let centre = Vec3::new(
         0.5 * (bb.min.x + bb.max.x),
         0.5 * (bb.min.y + bb.max.y),
         0.5 * (bb.min.z + bb.max.z),
-    ];
+    );
+    // With a pivot the model turns about its own origin, otherwise about its middle.
+    let axis = if options.pivot.is_some() { Vec3::new(0.0, 0.0, 0.0) } else { centre };
     // Widest the model gets from any azimuth: a cylinder around the vertical axis.
     let radius = poses
         .iter()
         .flat_map(|m| &m.verts)
-        .map(|v| (v.x - centre[0]).hypot(v.y - centre[1]))
+        .map(|v| (v.x - axis.x).hypot(v.y - axis.y))
         .fold(0.0, f64::max);
     let (sin_e, cos_e) = elevation_deg.to_radians().sin_cos();
     let tall = (bb.max.z - bb.min.z) * cos_e + 2.0 * radius * sin_e.abs();
-    let span = tall.max(2.0 * radius).max(1e-6);
-    let distance = span * 4.0;
+    let aspect = width as f64 / height as f64;
+    let fitted = tall.max(2.0 * radius / aspect).max(1e-6) * 1.04;
+    let view_height = options.pixels_per_unit.map_or(fitted, |k| height as f64 / k);
+    let scale = height as f64 / view_height;
+    let distance = (view_height.max(radius) + bb.max.z.abs() + bb.min.z.abs()) * 4.0;
     let direction = |mesh: &PolyMesh, i: usize| {
-            let (sin_a, cos_a) = (std::f64::consts::TAU * i as f64 / count as f64).sin_cos();
-            let camera = Camera {
-                eye: [
-                    centre[0] + distance * cos_e * sin_a,
-                    centre[1] - distance * cos_e * cos_a,
-                    centre[2] + distance * sin_e,
-                ],
-                target: centre,
-                up: [0.0, 0.0, 1.0],
-                width: size,
-                height: size,
-                ortho_height: Some(span * 1.04),
-                fov_y_degrees: None,
-            };
-            let frame = Frame::new(&camera, mesh)?;
-            let clipped = frame.clip(mesh);
-            let vp = (0, 0, size as i32, size as i32);
-            render_framebuffer(
-                clipped.as_ref().unwrap_or(mesh),
-                size,
-                size,
-                &[("", frame.axes, vp)],
-                PreviewOptions { transparent: true, hide_labels: true },
-                Some(&frame),
-            )
+        let turn = options.azimuth_deg.to_radians() + std::f64::consts::TAU * i as f64 / count as f64;
+        let (sin_a, cos_a) = turn.sin_cos();
+        let back = Vec3::new(cos_e * sin_a, -cos_e * cos_a, sin_e);
+        let right = Vec3::new(cos_a, sin_a, 0.0);
+        let up = Vec3::new(-sin_e * sin_a, sin_e * cos_a, cos_e);
+        let target = match options.pivot {
+            Some([px, py]) => {
+                right * ((width as f64 * 0.5 - px) / scale) + up * ((py - height as f64 * 0.5) / scale)
+            }
+            None => centre,
+        };
+        let eye = target + back * distance;
+        let camera = Camera {
+            eye: [eye.x, eye.y, eye.z],
+            target: [target.x, target.y, target.z],
+            up: [0.0, 0.0, 1.0],
+            width: width * supersample,
+            height: height * supersample,
+            ortho_height: Some(view_height),
+            fov_y_degrees: None,
+        };
+        let frame = Frame::new(&camera, mesh)?;
+        let clipped = frame.clip(mesh);
+        let (w, h) = (camera.width, camera.height);
+        render_framebuffer(
+            clipped.as_ref().unwrap_or(mesh),
+            w,
+            h,
+            &[("", frame.axes, (0, 0, w as i32, h as i32))],
+            PreviewOptions { transparent: true, hide_labels: true },
+            Style { pass: options.pass, shrink: supersample },
+            Some(&frame),
+        )
     };
     // Frames are independent, so they are shared out over the cores (wasm has no threads).
     let jobs = poses.len() * count;
@@ -1712,6 +1799,46 @@ pub fn render_sprite_sequence(
         .iter()
         .map(|_| images.by_ref().take(count).collect())
         .collect()
+}
+
+/// How sprite frames differ from the ordinary preview.
+#[derive(Clone, Copy)]
+struct Style {
+    pass: SpritePass,
+    shrink: usize,
+}
+
+impl Default for Style {
+    fn default() -> Self {
+        Self { pass: SpritePass::Lit, shrink: 1 }
+    }
+}
+
+/// Average `n * n` blocks, weighting colour by coverage so edges keep their hue.
+fn shrink(fb: &Framebuffer, n: usize) -> Framebuffer {
+    let (w, h) = (fb.w / n, fb.h / n);
+    let mut out = Framebuffer { w, h, rgb: vec![0; w * h * 3], alpha: vec![0; w * h], zbuf: Vec::new() };
+    for y in 0..h {
+        for x in 0..w {
+            let (mut sum, mut cover) = ([0u32; 3], 0u32);
+            for sy in y * n..(y + 1) * n {
+                for sx in x * n..(x + 1) * n {
+                    let a = u32::from(fb.alpha[sy * fb.w + sx]);
+                    cover += a;
+                    for (c, total) in sum.iter_mut().enumerate() {
+                        *total += a * u32::from(fb.rgb[(sy * fb.w + sx) * 3 + c]);
+                    }
+                }
+            }
+            if cover > 0 {
+                for c in 0..3 {
+                    out.rgb[(y * w + x) * 3 + c] = ((sum[c] + cover / 2) / cover) as u8;
+                }
+                out.alpha[y * w + x] = ((cover + (n * n) as u32 / 2) / (n * n) as u32) as u8;
+            }
+        }
+    }
+    out
 }
 
 /// Render a 2x2 multi-view orthographic + isometric contact sheet of `mesh` into a PNG file.
