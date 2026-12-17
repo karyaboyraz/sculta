@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 mod camera;
+mod sprites;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -330,6 +331,13 @@ fn main() {
                     }
                     process::exit(1);
                 }
+            }
+            return;
+        }
+        "sprites" => {
+            if let Err(e) = sprites::run(&args[1..]) {
+                eprintln!("ERR: {e}");
+                process::exit(1);
             }
             return;
         }

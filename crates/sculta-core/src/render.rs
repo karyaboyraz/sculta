@@ -1612,7 +1612,19 @@ pub fn render_sprite_pngs(
     count: usize,
     elevation_deg: f64,
 ) -> Result<Vec<Vec<u8>>, String> {
-    if mesh.faces.is_empty() || mesh.verts.is_empty() {
+    let mut frames = render_sprite_sequence(std::slice::from_ref(mesh), size, count, elevation_deg)?;
+    Ok(frames.pop().unwrap_or_default())
+}
+
+/// [`render_sprite_pngs`] for the poses of one animation: one list of directions per pose,
+/// all framed by the space the whole sequence occupies.
+pub fn render_sprite_sequence(
+    poses: &[PolyMesh],
+    size: usize,
+    count: usize,
+    elevation_deg: f64,
+) -> Result<Vec<Vec<Vec<u8>>>, String> {
+    if poses.is_empty() || poses.iter().any(|m| m.faces.is_empty() || m.verts.is_empty()) {
         return Err("cannot render empty mesh".into());
     }
     if !(1..=64).contains(&count) {
@@ -1621,24 +1633,28 @@ pub fn render_sprite_pngs(
     if !(-89.0..=89.0).contains(&elevation_deg) {
         return Err("sprite elevation must be in -89..=89 degrees".into());
     }
-    let bb = mesh.aabb();
+    let mut bb = poses[0].aabb();
+    for pose in &poses[1..] {
+        let other = pose.aabb();
+        bb.min = Vec3::new(bb.min.x.min(other.min.x), bb.min.y.min(other.min.y), bb.min.z.min(other.min.z));
+        bb.max = Vec3::new(bb.max.x.max(other.max.x), bb.max.y.max(other.max.y), bb.max.z.max(other.max.z));
+    }
     let centre = [
         0.5 * (bb.min.x + bb.max.x),
         0.5 * (bb.min.y + bb.max.y),
         0.5 * (bb.min.z + bb.max.z),
     ];
     // Widest the model gets from any azimuth: a cylinder around the vertical axis.
-    let radius = mesh
-        .verts
+    let radius = poses
         .iter()
+        .flat_map(|m| &m.verts)
         .map(|v| (v.x - centre[0]).hypot(v.y - centre[1]))
         .fold(0.0, f64::max);
     let (sin_e, cos_e) = elevation_deg.to_radians().sin_cos();
     let tall = (bb.max.z - bb.min.z) * cos_e + 2.0 * radius * sin_e.abs();
     let span = tall.max(2.0 * radius).max(1e-6);
     let distance = span * 4.0;
-    (0..count)
-        .map(|i| {
+    let direction = |mesh: &PolyMesh, i: usize| {
             let (sin_a, cos_a) = (std::f64::consts::TAU * i as f64 / count as f64).sin_cos();
             let camera = Camera {
                 eye: [
@@ -1664,7 +1680,37 @@ pub fn render_sprite_pngs(
                 PreviewOptions { transparent: true, hide_labels: true },
                 Some(&frame),
             )
-        })
+    };
+    // Frames are independent, so they are shared out over the cores (wasm has no threads).
+    let jobs = poses.len() * count;
+    let workers = if cfg!(target_arch = "wasm32") {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(1, usize::from).min(jobs)
+    };
+    let run = |first: usize| -> Vec<(usize, Result<Vec<u8>, String>)> {
+        (first..jobs)
+            .step_by(workers)
+            .map(|j| (j, direction(&poses[j / count], j % count)))
+            .collect()
+    };
+    let mut done = if workers == 1 {
+        run(0)
+    } else {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers).map(|w| scope.spawn(move || run(w))).collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().map_err(|_| "a render thread panicked".to_string()))
+                .collect::<Result<Vec<_>, _>>()
+                .map(|v| v.into_iter().flatten().collect::<Vec<_>>())
+        })?
+    };
+    done.sort_unstable_by_key(|(j, _)| *j);
+    let mut images = done.into_iter().map(|(_, png)| png);
+    poses
+        .iter()
+        .map(|_| images.by_ref().take(count).collect())
         .collect()
 }
 

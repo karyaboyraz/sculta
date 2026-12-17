@@ -29,6 +29,7 @@ pub mod mesh;
 pub mod ops;
 pub mod primitives;
 pub mod remesh;
+pub mod pose;
 pub mod render;
 pub mod scene;
 pub mod selector;
