@@ -42,6 +42,7 @@ fn command_usage(cmd: &str) -> Option<String> {
         ),
         "inspect" => "[--unit|-u m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>".into(),
         "spec" => "[--dialect|-d pipe|compact] [--topic|-t TOPIC | TOPIC] [--gbnf]".into(),
+        "sprites" => "IN.glb [--list] [--anim NAME] [--frames N] [--directions N] [--size PX] [--elevation DEG] --out NAME.png".into(),
         "version" => return Some("sculta version | sculta --version | sculta -V".into()),
         _ => return None,
     };
@@ -51,7 +52,7 @@ fn command_usage(cmd: &str) -> Option<String> {
 fn print_help() {
     let general_gap = LintOptions::for_profile(LintProfile::General).grazing_ratio;
     let mechanical_gap = LintOptions::for_profile(LintProfile::Mechanical).grazing_ratio;
-    let usage = ["eval", "lint", "render", "draw", "inspect", "spec", "version"]
+    let usage = ["eval", "lint", "render", "draw", "sprites", "inspect", "spec", "version"]
         .iter()
         .filter_map(|cmd| command_usage(cmd))
         .collect::<Vec<_>>()
