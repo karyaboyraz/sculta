@@ -15,6 +15,7 @@ use std::path::Path;
 
 mod blend;
 mod camera;
+mod texture;
 pub use camera::Camera;
 use camera::Frame;
 
@@ -225,6 +226,79 @@ impl Framebuffer {
         self.rgb[idx + 2] = b;
         if !self.alpha.is_empty() {
             self.alpha[idx / 3] = 255;
+        }
+    }
+
+    /// Depth-tested textured triangle. `uv` and `tint` (lit material colour, `0..=1`) are
+    /// per corner; `k` is each corner's reciprocal eye distance (all 1 when orthographic).
+    /// Texels with alpha below one half are cut out.
+    fn raster_tri_textured(
+        &mut self,
+        p: [[f32; 3]; 3],
+        k: [f64; 3],
+        uv: [[f32; 2]; 3],
+        tint: [[f32; 3]; 3],
+        emissive: [f32; 3],
+        image: &texture::Image,
+        vp: (i32, i32, i32, i32),
+    ) {
+        let order = raster_order(p[0][2], p[1][2], p[2][2]);
+        let p = order.map(|i| p[i]);
+        let k = order.map(|i| k[i]);
+        let uv = order.map(|i| uv[i]);
+        let tint = order.map(|i| tint[i]);
+        let [p0, p1, p2] = p;
+        let area = f64::from(p1[0] - p0[0]) * f64::from(p2[1] - p0[1])
+            - f64::from(p2[0] - p0[0]) * f64::from(p1[1] - p0[1]);
+        if area.abs() < 1e-4 {
+            return;
+        }
+        let x0 = (p0[0].min(p1[0]).min(p2[0]).floor() as i32).max(vp.0);
+        let x1 = (p0[0].max(p1[0]).max(p2[0]).ceil() as i32).min(vp.2 - 1);
+        let y0 = (p0[1].min(p1[1]).min(p2[1]).floor() as i32).max(vp.1);
+        let y1 = (p0[1].max(p1[1]).max(p2[1]).ceil() as i32).min(vp.3 - 1);
+        if x0 > x1 || y0 > y1 {
+            return;
+        }
+        let Some(mut coverage) = TriCoverage::new(p0, p1, p2, y0) else {
+            return;
+        };
+        let q = p.map(|v| [f64::from(v[0]), f64::from(v[1])]);
+        for y in y0..=y1 {
+            let Some((sx0, sx1)) = coverage.next_span(x0, x1) else {
+                continue;
+            };
+            let py = f64::from(y) + 0.5;
+            for x in sx0..=sx1 {
+                let px = x as f64 + 0.5;
+                let edge = |a: [f64; 2], b: [f64; 2]| ((b[0] - a[0]) * (py - a[1]) - (b[1] - a[1]) * (px - a[0])) / area;
+                let l0 = edge(q[1], q[2]);
+                let l1 = edge(q[2], q[0]);
+                let l2 = 1.0 - l0 - l1;
+                let z = (l0 * f64::from(p0[2]) + l1 * f64::from(p1[2]) + l2 * f64::from(p2[2])) as f32;
+                let i = y as usize * self.w + x;
+                if z >= self.zbuf[i] {
+                    continue;
+                }
+                let w = [l0.max(0.) * k[0], l1.max(0.) * k[1], l2.max(0.) * k[2]];
+                let sum = w[0] + w[1] + w[2];
+                if sum == 0.0 {
+                    continue;
+                }
+                let [a, b, c] = w.map(|v| (v / sum) as f32);
+                let texel = image.sample(
+                    a * uv[0][0] + b * uv[1][0] + c * uv[2][0],
+                    a * uv[0][1] + b * uv[1][1] + c * uv[2][1],
+                );
+                if texel[3] < 127.5 {
+                    continue;
+                }
+                self.zbuf[i] = z;
+                for ch in 0..3 {
+                    let lit = a * tint[0][ch] + b * tint[1][ch] + c * tint[2][ch];
+                    self.rgb[i * 3 + ch] = (texel[ch] * lit + emissive[ch] * 255.0).clamp(0.0, 255.0) as u8;
+                }
+            }
         }
     }
 
@@ -1164,7 +1238,15 @@ fn render_framebuffer(
         emissive: [f32; 3],
         alpha: f32,
         double_sided: bool,
+        /// Index into `images` and the corners' texture coordinates.
+        texture: Option<(usize, [[f32; 2]; 3])>,
     }
+
+    let images: Vec<Option<texture::Image>> = mesh
+        .materials
+        .iter()
+        .map(|m| m.base_color_tex.as_ref().and_then(texture::Image::decode))
+        .collect();
 
     let corner_normals = if mesh.smooth_angle_deg.is_some() {
         Some(mesh.compute_corner_normals_flat())
@@ -1221,7 +1303,12 @@ fn render_framebuffer(
         };
         let is_trans = alpha < 0.995;
         let nv_f = f.verts.len();
-        if !is_trans {
+        let textured = (!is_trans
+            && f.uvs.len() == nv_f
+            && images.get(f.mat_id as usize).is_some_and(Option::is_some))
+        .then_some(f.mat_id as usize);
+        // Textured surfaces carry their own detail: no outline lines over them.
+        if !is_trans && textured.is_none() {
             for i in 0..nv_f {
                 let u = f.verts[i];
                 let v = f.verts[(i + 1) % nv_f];
@@ -1239,7 +1326,7 @@ fn render_framebuffer(
             translucent_faces.push(fi);
         }
         // Keep the original corner index for each attribute, even when a vertex is reused.
-        if has_colors || corner_normals.is_some() {
+        if has_colors || corner_normals.is_some() || textured.is_some() {
             let normals = corner_normals.as_ref().map(|(all, offsets)| {
                 &all[offsets[fi]..offsets[fi + 1]]
             });
@@ -1258,6 +1345,7 @@ fn render_framebuffer(
                     emissive: emissive_rgb,
                     alpha,
                     double_sided,
+                    texture: textured.map(|m| (m, corners.map(|i| f.uvs[i]))),
                 });
             }
         } else {
@@ -1272,6 +1360,7 @@ fn render_framebuffer(
                     emissive: emissive_rgb,
                     alpha,
                     double_sided,
+                    texture: None,
                 });
             }
         }
@@ -1381,6 +1470,24 @@ fn render_framebuffer(
                 let p1 = proj_verts[t.verts[1]];
                 let p2 = proj_verts[t.verts[2]];
                 let flip = if back_facing { -1.0 } else { 1.0 };
+                if let Some((image, uv)) =
+                    t.texture.and_then(|(m, uv)| Some((images.get(m)?.as_ref()?, uv)))
+                {
+                    let tint = std::array::from_fn(|i| {
+                        let n = if t.is_smooth { t.corner_n[i] } else { t.face_n } * flip;
+                        let ndotk = n.dot(key_dir).max(0.0);
+                        let ndotf = n.dot(fill_dir).max(0.0);
+                        let lum = (0.24 + 0.16 * (0.5 + 0.5 * n.z) + 0.52 * ndotk + 0.18 * ndotf) as f32;
+                        t.base[i].map(|c| c * lum)
+                    });
+                    let p = [p0, p1, p2];
+                    let k = match frame {
+                        Some(f) if f.perspective => p.map(|v| f.reciprocal_distance(v[2])),
+                        _ => [1.0; 3],
+                    };
+                    fb.raster_tri_textured(p, k, uv, tint, t.emissive, image, *vp);
+                    continue;
+                }
                 if t.is_smooth {
                     let shade = |nv: Vec3, base: [f32; 3]| -> [f32; 3] {
                         let nv = nv * flip;
@@ -1493,6 +1600,72 @@ fn render_framebuffer(
 
         Ok(encode_png(&fb))
     })
+}
+
+/// Transparent orthographic sprites of `mesh` seen from `count` evenly spaced directions.
+///
+/// Direction 0 looks along +Y (the front view) and later ones turn counter-clockwise about Z.
+/// Every frame shares one scale and centre, so the frames can be animated as they are.
+pub fn render_sprite_pngs(
+    mesh: &PolyMesh,
+    size: usize,
+    count: usize,
+    elevation_deg: f64,
+) -> Result<Vec<Vec<u8>>, String> {
+    if mesh.faces.is_empty() || mesh.verts.is_empty() {
+        return Err("cannot render empty mesh".into());
+    }
+    if !(1..=64).contains(&count) {
+        return Err("sprite count must be in 1..=64".into());
+    }
+    if !(-89.0..=89.0).contains(&elevation_deg) {
+        return Err("sprite elevation must be in -89..=89 degrees".into());
+    }
+    let bb = mesh.aabb();
+    let centre = [
+        0.5 * (bb.min.x + bb.max.x),
+        0.5 * (bb.min.y + bb.max.y),
+        0.5 * (bb.min.z + bb.max.z),
+    ];
+    // Widest the model gets from any azimuth: a cylinder around the vertical axis.
+    let radius = mesh
+        .verts
+        .iter()
+        .map(|v| (v.x - centre[0]).hypot(v.y - centre[1]))
+        .fold(0.0, f64::max);
+    let (sin_e, cos_e) = elevation_deg.to_radians().sin_cos();
+    let tall = (bb.max.z - bb.min.z) * cos_e + 2.0 * radius * sin_e.abs();
+    let span = tall.max(2.0 * radius).max(1e-6);
+    let distance = span * 4.0;
+    (0..count)
+        .map(|i| {
+            let (sin_a, cos_a) = (std::f64::consts::TAU * i as f64 / count as f64).sin_cos();
+            let camera = Camera {
+                eye: [
+                    centre[0] + distance * cos_e * sin_a,
+                    centre[1] - distance * cos_e * cos_a,
+                    centre[2] + distance * sin_e,
+                ],
+                target: centre,
+                up: [0.0, 0.0, 1.0],
+                width: size,
+                height: size,
+                ortho_height: Some(span * 1.04),
+                fov_y_degrees: None,
+            };
+            let frame = Frame::new(&camera, mesh)?;
+            let clipped = frame.clip(mesh);
+            let vp = (0, 0, size as i32, size as i32);
+            render_framebuffer(
+                clipped.as_ref().unwrap_or(mesh),
+                size,
+                size,
+                &[("", frame.axes, vp)],
+                PreviewOptions { transparent: true, hide_labels: true },
+                Some(&frame),
+            )
+        })
+        .collect()
 }
 
 /// Render a 2x2 multi-view orthographic + isometric contact sheet of `mesh` into a PNG file.

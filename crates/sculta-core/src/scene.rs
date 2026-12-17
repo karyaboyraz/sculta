@@ -781,6 +781,19 @@ impl Scene {
         crate::render::render_view_png_bytes(&mesh, size, view).map_err(SceneError::OpFailed)
     }
 
+    /// Transparent sprites from `count` directions: all named parts, or the last one.
+    pub fn render_sprite_pngs(
+        &self,
+        all: bool,
+        size: usize,
+        count: usize,
+        elevation_deg: f64,
+    ) -> Result<Vec<Vec<u8>>, SceneError> {
+        let mesh = if all { self.merged_scene_mesh()? } else { self.merged_mesh(None)? };
+        crate::render::render_sprite_pngs(&mesh, size, count, elevation_deg)
+            .map_err(SceneError::OpFailed)
+    }
+
     pub fn export_blueprint_svg(
         &self,
         path: &Path,

@@ -360,6 +360,8 @@ fn main() {
     let mut render_view: String = "quad".into();
     let mut camera_path = None;
     let mut preset_option = false;
+    let mut sprites: Option<usize> = None;
+    let mut elevation = 30.0_f64;
     let mut in_file: Option<String> = None;
     let mut options_ended = false;
 
@@ -438,6 +440,20 @@ fn main() {
                     eprintln!("ERR: --camera requires a JSON file");
                     process::exit(2)
                 })));
+                i += 2;
+            }
+            "--sprites" if is_render_cmd => {
+                sprites = Some(option_value(&args, i).and_then(|v| v.parse().ok()).unwrap_or_else(|| {
+                    eprintln!("ERR: --sprites requires a direction count");
+                    process::exit(2)
+                }));
+                i += 2;
+            }
+            "--elevation" if is_render_cmd => {
+                elevation = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or_else(|| {
+                    eprintln!("ERR: --elevation requires degrees");
+                    process::exit(2)
+                });
                 i += 2;
             }
             "--size" => {
@@ -663,7 +679,18 @@ fn main() {
             }
             for out in out_paths.iter().chain(render_path.iter()) {
                 if out.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
-                    let res = if let Some(ref path) = camera_path {
+                    let res = if let Some(count) = sprites {
+                        scene.render_sprite_pngs(export_scene, render_size, count, elevation).and_then(|frames| {
+                            let stem = out.file_stem().unwrap_or_default().to_string_lossy();
+                            for (n, png) in frames.iter().enumerate() {
+                                let path = out.with_file_name(format!("{stem}_{n:02}.png"));
+                                std::fs::write(&path, png).map_err(|e| {
+                                    sculta_core::SceneError::OpFailed(format!("write {}: {e}", path.display()))
+                                })?;
+                            }
+                            Ok(())
+                        })
+                    } else if let Some(ref path) = camera_path {
                         camera::render(&scene, export_scene, path, out)
                     } else if export_scene {
                         scene.render_preview_scene_view(out, render_size, &render_view)
