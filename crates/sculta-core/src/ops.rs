@@ -3216,14 +3216,18 @@ pub fn decimate_mesh(
     }
 }
 
-type DecimationTri = ([usize; 3], u16, SmallVec<[Tag; 2]>);
+/// Triangle vertices, material, tags and per-corner `TEXCOORD_0` (when the source face has it).
+type DecimationTri = ([usize; 3], u16, SmallVec<[Tag; 2]>, Option<[[f32; 2]; 3]>);
 
 fn decimation_triangles(mesh: &PolyMesh) -> Vec<DecimationTri> {
     let mut tris = Vec::new();
     for (fi, f) in mesh.faces.iter().enumerate() {
-        for tri in mesh.triangulate_face(fi) {
+        let has_uvs = f.uvs.len() == f.verts.len();
+        for c in mesh.triangulate_face_corners(fi) {
+            let tri = c.map(|i| f.verts[i]);
             if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
-                tris.push((tri, f.mat_id, f.tags.clone()));
+                let uvs = has_uvs.then(|| c.map(|i| f.uvs[i]));
+                tris.push((tri, f.mat_id, f.tags.clone(), uvs));
             }
         }
     }
@@ -3308,7 +3312,7 @@ fn decimate_to_goal(
     let mut alive_tri = vec![true; tris.len()];
     let mut alive_vert = vec![true; verts.len()];
 
-    for (ti, (t, _, _)) in tris.iter().enumerate() {
+    for (ti, (t, ..)) in tris.iter().enumerate() {
         let p0 = verts[t[0]];
         let p1 = verts[t[1]];
         let p2 = verts[t[2]];
@@ -3436,7 +3440,35 @@ fn decimate_to_goal(
     let mut seen_edges: HashSet<(usize, usize)> = HashSet::with_capacity(tris.len() * 2);
     let mut heap: BinaryHeap<EdgeItem> = BinaryHeap::with_capacity(tris.len() * 2);
 
-    for (t, _, _) in &tris {
+    // Open edges (used by one triangle) get a heavy plane perpendicular to the face, so
+    // collapses nearby keep the outline of open surfaces. Closed solids have none.
+    let mut edge_use: std::collections::HashMap<(usize, usize), u32> = Default::default();
+    for (t, ..) in &tris {
+        for k in 0..3 {
+            *edge_use.entry(crate::mesh::edge_key(t[k], t[(k + 1) % 3])).or_insert(0) += 1;
+        }
+    }
+    for (t, ..) in &tris {
+        let [p0, p1, p2] = t.map(|i| verts[i]);
+        let face_n = (p1 - p0).cross(p2 - p0);
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            if edge_use[&crate::mesh::edge_key(a, b)] != 1 {
+                continue;
+            }
+            let side = (verts[b] - verts[a]).cross(face_n);
+            let len = side.len();
+            if len < 1e-12 {
+                continue;
+            }
+            let n = side * (10.0 / len);
+            let q = Quadric::from_plane(n.x, n.y, n.z, -n.dot(verts[a]));
+            quadrics[a].add_assign(&q);
+            quadrics[b].add_assign(&q);
+        }
+    }
+
+    for (t, ..) in &tris {
         for &(a, b) in &[(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
             let e = if a < b { (a, b) } else { (b, a) };
             if seen_edges.insert(e) {
@@ -3552,6 +3584,39 @@ fn decimate_to_goal(
             continue;
         };
 
+        // Slide UVs along the collapsed edge. Each dying triangle is one UV "wedge" (the pair of
+        // coordinates at u and v); a surviving corner follows the wedge it matches, so the two
+        // sides of a seam stay apart. A corner that matches no wedge keeps its coordinate.
+        let edge = verts[v] - verts[u];
+        let s = if edge.len_sq() > 0.0 {
+            ((new_p - verts[u]).dot(edge) / edge.len_sq()).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let mut wedges: SmallVec<[[[f32; 2]; 2]; 2]> = SmallVec::new();
+        for &ti in &v_tris[u] {
+            let (t, _, _, uvs) = &tris[ti];
+            if let (true, Some(uvs)) = (alive_tri[ti], uvs) {
+                let corner = |x: usize| t.iter().position(|&i| i == x).map(|k| uvs[k]);
+                if let (Some(a), Some(b)) = (corner(u), corner(v)) {
+                    wedges.push([a, b]);
+                }
+            }
+        }
+        for &ti in v_tris[u].iter().chain(&v_tris[v]) {
+            let (t, _, _, uvs) = &mut tris[ti];
+            let Some(uvs) = uvs else { continue };
+            if !alive_tri[ti] || (t.contains(&u) && t.contains(&v)) {
+                continue;
+            }
+            for (k, &vi) in t.iter().enumerate() {
+                let end = if vi == u { 0 } else if vi == v { 1 } else { continue };
+                if let Some([a, b]) = wedges.iter().find(|w| w[end] == uvs[k]) {
+                    uvs[k] = [a[0] + (b[0] - a[0]) * s, a[1] + (b[1] - a[1]) * s];
+                }
+            }
+        }
+
         // Perform collapse: merge v into u at new_p
         verts[u] = new_p;
         quadrics[u] = quadrics[u].add(&quadrics[v]);
@@ -3610,7 +3675,7 @@ fn decimate_to_goal(
     out.pivot = mesh.pivot;
     out.render_meta = mesh.render_meta.clone();
     let mut remap: Vec<Option<usize>> = vec![None; verts.len()];
-    for (ti, (t, mat_id, tags)) in tris.into_iter().enumerate() {
+    for (ti, (t, mat_id, tags, uvs)) in tris.into_iter().enumerate() {
         if !alive_tri[ti] {
             continue;
         }
@@ -3629,6 +3694,7 @@ fn decimate_to_goal(
         let fi = out.add_face(nv, op_id, None);
         out.faces[fi].mat_id = mat_id;
         out.faces[fi].tags = tags;
+        out.faces[fi].uvs = uvs.map(|u| u.to_vec()).unwrap_or_default();
     }
     if let Some(field) = crate::spatial::CornerColorField::of(mesh) {
         field.paint(&mut out);
